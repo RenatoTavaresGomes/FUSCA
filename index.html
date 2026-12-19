@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Fusca Baja — pista de obstáculos</title>
+<meta name="claude:search" content="Jogo 3D de um Fusca baja numa pista branca de obstáculos, com suspensão independente nas quatro rodas, lombadas, ondulações, cones, degraus e rampa de salto. Dá para jogar sozinho ou com outra pessoa ao mesmo tempo, um aparelho como anfitrião e um carro para cada um. Funciona no computador com teclado ou controle e no celular com volante e pedais na tela. Parecido com um simulador leve de off-road ou um jogo de buggy.">
+<style>
+  :root { color-scheme: light; --tinta:#11151c; --fraco:#6b7280; --borda:#dfe3ea; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin:0; height:100%; overflow:hidden; background:#f2f4f8; color:var(--tinta);
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  canvas { display:block; width:100%; height:100%; touch-action:none; }
+  .escondido { display:none !important; }
+  @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<canvas id="tela"></canvas>
+
+<style>
+  #carregando { position:fixed; inset:0; display:grid; place-content:center; gap:.6rem;
+    text-align:center; background:#f2f4f8; font-size:.95rem; color:var(--fraco); }
+  #carregando b { font-size:1.15rem; color:var(--tinta); }
+</style>
+<div id="carregando"><b>Fusca Baja</b>carregando o modelo…</div>
+
+<style>
+  #hud { position:fixed; top:0; left:0; right:0; padding:12px; display:flex; gap:10px;
+    align-items:flex-start; justify-content:space-between; pointer-events:none; }
+  .cartao { background:rgba(255,255,255,.88); border:1px solid var(--borda); border-radius:12px;
+    padding:10px 12px; backdrop-filter:blur(6px); box-shadow:0 2px 10px rgba(16,24,40,.06); }
+  #painelVel { display:flex; align-items:baseline; gap:6px; }
+  #velocidade { font-size:2rem; font-weight:700; line-height:1; font-variant-numeric:tabular-nums; }
+  #painelVel small { color:var(--fraco); }
+  #marcha { margin-left:8px; font-weight:600; color:var(--fraco); }
+  #suspensao { display:grid; grid-template-columns:1fr 1fr; gap:6px 10px; margin-top:10px; width:170px; }
+  .barra { position:relative; height:14px; border-radius:7px; background:#e8ebf0; overflow:hidden; }
+  .barra i { position:absolute; inset:0 auto 0 0; width:0; background:#3bb273; transition:width .05s linear; }
+  .barra.noar i { background:#e4572e; width:100% !important; opacity:.25; }
+  .barra b { position:absolute; right:6px; top:0; font-size:9px; line-height:14px; color:var(--fraco); font-weight:600; }
+  #rotuloSusp { font-size:.7rem; letter-spacing:.08em; text-transform:uppercase; color:var(--fraco); }
+</style>
+<div id="hud">
+  <div class="cartao">
+    <div id="painelVel"><span id="velocidade">0</span><small>km/h</small><span id="marcha">D</span></div>
+    <div id="rotuloSusp" style="margin-top:8px">suspensão</div>
+    <div id="suspensao"></div>
+  </div>
+
+  <style>
+    #painelRede { min-width:180px; max-width:230px; pointer-events:auto; }
+    #painelRede h3 { margin:0 0 6px; font-size:.72rem; letter-spacing:.08em; text-transform:uppercase; color:var(--fraco); }
+    #listaJogadores { list-style:none; margin:0; padding:0; font-size:.85rem; }
+    #listaJogadores li { display:flex; align-items:center; gap:6px; padding:2px 0; }
+    #listaJogadores em { font-style:normal; font-size:.68rem; color:var(--fraco); border:1px solid var(--borda);
+      border-radius:999px; padding:0 6px; margin-left:auto; }
+    #listaJogadores .vazio { color:var(--fraco); font-size:.8rem; }
+    .bolinha { width:10px; height:10px; border-radius:50%; flex:0 0 auto; }
+    #codigoSala { font-size:.82rem; font-weight:600; letter-spacing:.1em; margin-top:8px; }
+    #estadoRede { font-size:.72rem; color:var(--fraco); margin-top:4px; }
+    #estadoRede.ok { color:#2f855a; }
+    #avisoAnfitriao { font-size:.72rem; color:var(--fraco); margin-top:2px; }
+    .botao { font:inherit; font-size:.82rem; border:1px solid var(--borda); background:#fff; color:var(--tinta);
+      border-radius:9px; padding:7px 10px; cursor:pointer; width:100%; margin-top:8px; }
+    .botao:active { background:#eef1f6; }
+    .botao.destaque { background:var(--tinta); color:#fff; border-color:var(--tinta); }
+  </style>
+  <div class="cartao" id="painelRede">
+    <h3>Na partida</h3>
+    <ul id="listaJogadores"></ul>
+    <div id="avisoAnfitriao"></div>
+    <div id="codigoSala" class="escondido"></div>
+    <div id="estadoRede">conectando…</div>
+    <button class="botao escondido" id="btnLargada">Reposicionar todos na largada</button>
+    <button class="botao" id="abrirMenu">Menu</button>
+  </div>
+</div>
+
+<style>
+  #toques { position:fixed; left:0; right:0; bottom:0; padding:14px; display:flex;
+    align-items:flex-end; justify-content:space-between; gap:12px; pointer-events:none; }
+  #volante { position:relative; pointer-events:auto; width:min(46vw,320px); height:74px;
+    background:rgba(255,255,255,.85); border:1px solid var(--borda); border-radius:999px;
+    touch-action:none; display:flex; align-items:center; justify-content:center; }
+  #volante span.dica { font-size:.72rem; color:var(--fraco); position:relative; z-index:1; pointer-events:none; }
+  #marcaVolante { position:absolute; top:8px; bottom:8px; left:50%; width:84px; margin-left:-42px;
+    border-radius:999px; background:var(--tinta); opacity:.12; }
+  #pedais { display:flex; gap:10px; pointer-events:auto; }
+  .pedal { width:92px; height:74px; border-radius:16px; border:1px solid var(--borda);
+    background:rgba(255,255,255,.85); font:inherit; font-weight:600; font-size:.85rem; color:var(--tinta);
+    display:grid; place-content:center; touch-action:none; cursor:pointer; }
+  .pedal.apertado { background:var(--tinta); color:#fff; }
+  #btnEndireitar { width:54px; height:54px; border-radius:50%; font-size:1.1rem; }
+  @media (min-width:900px) and (pointer:fine) { #toques { opacity:.35; } }
+</style>
+<div id="toques">
+  <div id="volante"><div id="marcaVolante"></div><span class="dica">arraste para virar</span></div>
+  <div id="pedais">
+    <button class="pedal" id="btnEndireitar" title="Endireitar o carro">↻</button>
+    <button class="pedal" id="btnFrear">FREIO</button>
+    <button class="pedal" id="btnAcelerar">ACELERA</button>
+  </div>
+</div>
+
+<style>
+  #menu { position:fixed; inset:0; display:grid; place-content:center; padding:20px;
+    background:rgba(242,244,248,.92); backdrop-filter:blur(3px); z-index:10; }
+  #menu .caixa { background:#fff; border:1px solid var(--borda); border-radius:16px; padding:22px;
+    width:min(92vw,420px); box-shadow:0 10px 40px rgba(16,24,40,.12); }
+  #menu h1 { margin:0 0 4px; font-size:1.3rem; }
+  #menu p { margin:0 0 14px; color:var(--fraco); font-size:.88rem; line-height:1.5; }
+  #campoApelido, #campoCodigo { width:100%; font:inherit; padding:9px 11px; border:1px solid var(--borda);
+    border-radius:9px; margin-bottom:4px; }
+  #campoCodigo { text-transform:uppercase; letter-spacing:.12em; margin-top:8px; }
+  #dicaCodigo { font-size:.75rem; color:var(--fraco); line-height:1.4; margin-bottom:2px; }
+  #menu .linha { display:flex; gap:10px; }
+  #menu .linha .botao { margin-top:10px; }
+  #menu ul { margin:14px 0 0; padding-left:18px; color:var(--fraco); font-size:.8rem; line-height:1.6; }
+</style>
+<div id="menu" class="escondido">
+  <div class="caixa">
+    <h1>Fusca Baja</h1>
+    <p>Um carro para cada aparelho. Um dos dois abre a partida como anfitrião; o outro entra e aparece na pista na hora.</p>
+    <label for="campoApelido" style="font-size:.78rem;color:var(--fraco)">Seu nome na partida</label>
+    <input id="campoApelido" maxlength="18" placeholder="Renato" autocomplete="off">
+    <input id="campoCodigo" class="escondido" maxlength="8" placeholder="código da sala (para entrar)"
+           autocomplete="off" autocapitalize="characters" spellcheck="false">
+    <div id="dicaCodigo" class="escondido">Quem abre a partida recebe um código; quem entra digita esse código aqui.</div>
+    <div class="linha">
+      <button class="botao destaque" id="btnHospedar">Abrir partida (anfitrião)</button>
+      <button class="botao" id="btnEntrar">Entrar na partida</button>
+    </div>
+    <button class="botao" id="btnSozinho">Jogar sozinho</button>
+    <ul>
+      <li>Celular: volante embaixo à esquerda, pedais à direita.</li>
+      <li>PC: setas ou WASD, espaço = freio de mão, R = endireitar.</li>
+      <li>Controle PS4: analógico esquerdo, R2 acelera, L2 freia, △ endireita.</li>
+    </ul>
+  </div>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module" src="app.js"></script>
+<script>
+  // se o jogo não tiver iniciado em 15 s, explica em vez de deixar "carregando" para sempre
+  setTimeout(() => {
+    const c = document.getElementById("carregando");
+    if (!c || c.classList.contains("escondido")) return;
+    c.textContent = "";
+    const t = document.createElement("b");
+    t.textContent = "Não consegui iniciar o jogo";
+    const p = document.createElement("div");
+    p.textContent = "Verifique a conexão e recarregue a página. O jogo precisa de WebGL (3D) no navegador.";
+    c.append(t, p);
+  }, 15000);
+</script>
+
+</body>
+</html>
