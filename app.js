@@ -362,10 +362,22 @@ function removerTelinha(id) {
   telinhas.delete(id);
 }
 
+function tocar(v) {
+  const p = v.play?.();
+  if (p && p.catch) p.catch(() => {
+    // navegador bloqueou o som sem um toque na tela: o próximo toque libera
+    const liberar = () => { v.play().catch(() => {}); removeEventListener("pointerdown", liberar); };
+    addEventListener("pointerdown", liberar);
+  });
+}
+
 function aoStreamRemoto(id, stream) {
   if (!stream) { removerTelinha(id); return; }
-  const carro = estado.carros.get(id);
-  telinhaDe(id, carro?.nome || "Jogador").srcObject = stream;
+  const nome = estado.rede?.nomeDoId?.(id) || estado.carros.get(id)?.nome || "Jogador";
+  const v = telinhaDe(id, nome);
+  v._envolt.querySelector("b").textContent = nome;
+  v.srcObject = stream;
+  tocar(v);
 }
 
 let micLigado = false, camLigada = false;
@@ -375,6 +387,7 @@ async function alternarMic() {
   const ok = await estado.rede.ligarMic(!micLigado);
   if (ok) micLigado = !micLigado;
   $("btnMic").classList.toggle("ativo", micLigado);
+  $("btnMic").textContent = micLigado ? "Microfone ligado" : "Ligar microfone";
   atualizarTelinhaLocal();
 }
 
@@ -383,13 +396,15 @@ async function alternarCam() {
   const ok = await estado.rede.ligarCam(!camLigada);
   if (ok) camLigada = !camLigada;
   $("btnCam").classList.toggle("ativo", camLigada);
+  $("btnCam").textContent = camLigada ? "Câmera ligada" : "Ligar câmera";
   atualizarTelinhaLocal();
 }
 
 function atualizarTelinhaLocal() {
   const stream = estado.rede?.streamLocal?.();
   if (stream && (micLigado || camLigada)) {
-    telinhaDe("eu", "você").srcObject = stream;
+    const v = telinhaDe("eu", "você");
+    if (v.srcObject !== stream) { v.srcObject = stream; tocar(v); }
   } else {
     removerTelinha("eu");
   }
@@ -559,6 +574,7 @@ async function iniciar() {
   desenharPainel();
   requestAnimationFrame(laco);
   montarRede();
+  setInterval(() => { if (estado.emPartida) desenharPainel(); }, 1000);
 }
 
 iniciar();

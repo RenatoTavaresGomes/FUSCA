@@ -57,31 +57,70 @@ export async function criarRede({ aoMudarJogadores, aoLargada, aoErro, aoStreamR
   const participantes = new Set();
 
   // --------------------------------------------------------- áudio/vídeo
-  let meuStream = null;            // MediaStream local (mic/câmera), null = desligado
-  const chamadas = new Map();      // id real -> MediaConnection
-  const streamsRemotos = new Map(); // id real -> MediaStream
-  const ultimaTentativa = new Map(); // id real -> timestamp da última tentativa de chamada
+  // Cada direção é uma chamada própria: quem tem mic/câmera ligado LIGA para
+  // todo mundo levando o seu stream; quem recebe atende sem mandar nada.
+  // Assim ninguém depende de renegociar uma chamada que já existe.
+  let meuStream = null;               // MediaStream local (mic/câmera)
+  const saindo = new Map();           // id real -> MediaConnection que eu fiz (leva o meu stream)
+  const chegando = new Map();         // id real -> MediaConnection que recebi (traz o stream do outro)
+  const streamsRemotos = new Map();   // id real -> MediaStream
+  const ultimaTentativa = new Map();  // id real -> ms
+
+  const temFaixas = () => !!meuStream && meuStream.getTracks().some((t) => t.readyState === "live");
 
   function chamarTodosConhecidos() {
-    if (!peer) return;
+    if (!peer || peer.destroyed || !temFaixas()) return;
     const agora = Date.now();
     for (const id of participantes) {
-      if (id === meuId() || chamadas.has(id)) continue;
+      if (!id || id === meuId() || saindo.has(id)) continue;
       if (agora - (ultimaTentativa.get(id) || 0) < 4000) continue;
       ultimaTentativa.set(id, agora);
-      try {
-        const chamada = peer.call(id, meuStream || new MediaStream());
-        ligarChamada(id, chamada);
-      } catch {}
+      let chamada;
+      try { chamada = peer.call(id, meuStream); } catch { continue; }
+      if (!chamada) continue;
+      saindo.set(id, chamada);
+      const fim = () => { if (saindo.get(id) === chamada) saindo.delete(id); };
+      chamada.on("close", fim);
+      chamada.on("error", fim);
     }
   }
 
-  function ligarChamada(id, chamada) {
-    chamadas.set(id, chamada);
-    chamada.on("stream", (streamRemoto) => { streamsRemotos.set(id, streamRemoto); aoStreamRemoto?.(id, streamRemoto); });
-    const encerrar = () => { chamadas.delete(id); streamsRemotos.delete(id); aoStreamRemoto?.(id, null); };
-    chamada.on("close", encerrar);
-    chamada.on("error", encerrar);
+  // stream mudou (faixa nova): derruba as chamadas que eu fiz e liga de novo com tudo
+  function religarTodos() {
+    for (const [, c] of saindo) { try { c.close(); } catch {} }
+    saindo.clear();
+    ultimaTentativa.clear();
+    chamarTodosConhecidos();
+  }
+
+  function receberChamada(chamada) {
+    const id = chamada.peer;
+    const antiga = chegando.get(id);
+    if (antiga && antiga !== chamada) { try { antiga.close(); } catch {} }
+    chegando.set(id, chamada);
+    chamada.answer();   // só recebo nesta chamada; o meu stream vai na que EU faço
+    chamada.on("stream", (s) => { streamsRemotos.set(id, s); aoStreamRemoto?.(id, s); });
+    const fim = () => {
+      if (chegando.get(id) !== chamada) return;
+      chegando.delete(id); streamsRemotos.delete(id); aoStreamRemoto?.(id, null);
+    };
+    chamada.on("close", fim);
+    chamada.on("error", fim);
+    // se eu também tenho mic/câmera, garanto a volta
+    chamarTodosConhecidos();
+  }
+
+  async function pegarFaixa(tipo) {
+    const pedido = tipo === "audio"
+      ? { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }
+      : { video: { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 20 }, facingMode: "user" } };
+    const novo = await navigator.mediaDevices.getUserMedia(pedido);
+    const faixas = tipo === "audio" ? novo.getAudioTracks() : novo.getVideoTracks();
+    if (!meuStream) meuStream = new MediaStream();
+    faixas.forEach((t) => meuStream.addTrack(t));
+    // um stream novo (objeto novo) para a telinha local e para as chamadas
+    meuStream = new MediaStream(meuStream.getTracks());
+    religarTodos();
   }
 
   function meuId() { return peer?.id || ""; }
@@ -131,10 +170,7 @@ export async function criarRede({ aoMudarJogadores, aoLargada, aoErro, aoStreamR
   }
 
   function ligarPeerParaChamadas() {
-    peer.on("call", (chamada) => {
-      chamada.answer(meuStream || new MediaStream());
-      ligarChamada(chamada.peer, chamada);
-    });
+    peer.on("call", receberChamada);
   }
 
   async function abrir(apelido, recuperando) {
@@ -260,8 +296,11 @@ export async function criarRede({ aoMudarJogadores, aoLargada, aoErro, aoStreamR
     const agora = Date.now();
     if (agora - ultimoPing > PING_MS) {
       ultimoPing = agora;
-      if (papel === "anfitriao") for (const [id, c] of clientes) if (c.conn.open) enviarPara(id, { t: "ping", ts: agora });
-      else if (conexaoAnfitriao?.open) conexaoAnfitriao.send({ t: "ping", ts: agora });
+      if (papel === "anfitriao") {
+        for (const [id, c] of clientes) if (c.conn.open) enviarPara(id, { t: "ping", ts: agora });
+      } else if (conexaoAnfitriao?.open) {
+        try { conexaoAnfitriao.send({ t: "ping", ts: agora }); } catch {}
+      }
     }
     if (agora - ultimoEnvio < 1000 / ENVIO_HZ) return;
     ultimoEnvio = agora;
@@ -324,35 +363,25 @@ export async function criarRede({ aoMudarJogadores, aoLargada, aoErro, aoStreamR
 
     // --------------------------------------------------- áudio/vídeo
     async ligarMic(ligado) {
-      if (ligado) {
-        const faixa = meuStream?.getAudioTracks()[0];
-        if (faixa) { faixa.enabled = true; return true; }
-        try {
-          const novo = await navigator.mediaDevices.getUserMedia({ audio: true });
-          if (meuStream) novo.getAudioTracks().forEach((t) => meuStream.addTrack(t));
-          else meuStream = novo;
-          chamarTodosConhecidos();
-          return true;
-        } catch { return false; }
-      }
-      meuStream?.getAudioTracks().forEach((t) => (t.enabled = false));
-      return true;
+      const faixa = meuStream?.getAudioTracks().find((t) => t.readyState === "live");
+      if (!ligado) { if (faixa) faixa.enabled = false; return true; }
+      if (faixa) { faixa.enabled = true; return true; }
+      try { await pegarFaixa("audio"); return true; } catch { return false; }
     },
 
     async ligarCam(ligado) {
-      if (ligado) {
-        const faixa = meuStream?.getVideoTracks()[0];
-        if (faixa) { faixa.enabled = true; return true; }
-        try {
-          const novo = await navigator.mediaDevices.getUserMedia({ video: { width: 240, height: 180 } });
-          if (meuStream) novo.getVideoTracks().forEach((t) => meuStream.addTrack(t));
-          else meuStream = novo;
-          chamarTodosConhecidos();
-          return true;
-        } catch { return false; }
+      const faixa = meuStream?.getVideoTracks().find((t) => t.readyState === "live");
+      if (!ligado) { if (faixa) faixa.enabled = false; return true; }
+      if (faixa) { faixa.enabled = true; return true; }
+      try { await pegarFaixa("video"); return true; } catch { return false; }
+    },
+
+    nomeDoId(id) {
+      if (id === PREFIXO + codigo && papel !== "anfitriao") {
+        return limpar(doAnfitriao.find((j) => j?.anfitriao)?.nome) || "Anfitrião";
       }
-      meuStream?.getVideoTracks().forEach((t) => (t.enabled = false));
-      return true;
+      if (papel === "anfitriao") return clientes.get(id)?.nome || "Jogador";
+      return limpar(doAnfitriao.find((j) => j?.id === id)?.nome) || "Jogador";
     },
 
     streamLocal: () => meuStream,

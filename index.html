@@ -68,7 +68,7 @@
       border-radius:9px; padding:7px 10px; cursor:pointer; width:100%; margin-top:8px; }
     .botao:active { background:#eef1f6; }
     .botao.destaque { background:var(--tinta); color:#fff; border-color:var(--tinta); }
-    #controlesMidia { display:flex; gap:8px; margin-top:8px; }
+    #controlesMidia { display:flex; flex-direction:column; gap:6px; margin-top:8px; }
     #controlesMidia .botao { margin-top:0; }
     #controlesMidia .botao.ativo { background:#2f855a; color:#fff; border-color:#2f855a; }
     #avisoSemMidia { font-size:.68rem; color:var(--fraco); margin-top:8px; line-height:1.4; }
@@ -80,8 +80,8 @@
     <div id="codigoSala" class="escondido"></div>
     <div id="estadoRede">conectando…</div>
     <div id="controlesMidia" class="escondido">
-      <button class="botao" id="btnMic" title="Microfone">🎙️</button>
-      <button class="botao" id="btnCam" title="Câmera">📷</button>
+      <button class="botao" id="btnMic">Ligar microfone</button>
+      <button class="botao" id="btnCam">Ligar câmera</button>
     </div>
     <div id="avisoSemMidia" class="escondido">chat de voz/câmera só na versão hospedada (GitHub)</div>
     <button class="botao escondido" id="btnLargada">Reposicionar todos na largada</button>
