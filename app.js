@@ -267,12 +267,14 @@ function sincronizarCarros() {
     }
     carro.nome = textoSeguro(j.nome) || "Jogador";
     carro.ehAnfitriao = !!j.ehAnfitriao;
+    carro.ping = typeof j.ping === "number" ? j.ping : null;
     carro.aplicarEstadoDaRede(j.carro);
   }
   for (const [id, carro] of estado.carros) {
     if (vistos.has(id)) continue;
     cena.remove(carro.visual.raiz);
     estado.carros.delete(id);
+    removerTelinha(id);
     desenharPainel();
   }
 }
@@ -281,13 +283,19 @@ function desenharPainel() {
   const lista = $("listaJogadores");
   lista.textContent = "";
 
-  const linha = (nome, cor, marca, eu) => {
+  const linha = (nome, cor, marca, eu, ping) => {
     const li = document.createElement("li");
     const bolinha = document.createElement("span");
     bolinha.className = "bolinha";
     bolinha.style.background = `#${cor.toString(16).padStart(6, "0")}`;
     li.appendChild(bolinha);
     li.appendChild(document.createTextNode(nome + (eu ? " (você)" : "")));
+    if (typeof ping === "number") {
+      const p = document.createElement("span");
+      p.className = "ping";
+      p.textContent = `${Math.round(ping)} ms`;
+      li.appendChild(p);
+    }
     if (marca) {
       const tag = document.createElement("em");
       tag.textContent = marca;
@@ -297,8 +305,8 @@ function desenharPainel() {
   };
 
   const souAnfitriao = !!estado.rede?.souAnfitriao();
-  if (estado.emPartida) linha(estado.apelido || "Você", CORES[0], souAnfitriao ? "anfitrião" : "", true);
-  for (const [, carro] of estado.carros) linha(carro.nome || "Jogador", carro.cor, carro.ehAnfitriao ? "anfitrião" : "", false);
+  if (estado.emPartida) linha(estado.apelido || "Você", CORES[0], souAnfitriao ? "anfitrião" : "", true, estado.rede?.meuPing?.());
+  for (const [, carro] of estado.carros) linha(carro.nome || "Jogador", carro.cor, carro.ehAnfitriao ? "anfitrião" : "", false, carro.ping);
 
   if (!lista.childElementCount) {
     const li = document.createElement("li");
@@ -314,6 +322,10 @@ function desenharPainel() {
   const cod = estado.rede?.codigo?.() || "";
   $("codigoSala").classList.toggle("escondido", !(souAnfitriao && cod));
   $("codigoSala").textContent = cod ? `código: ${cod}` : "";
+
+  const comMidia = !!estado.rede?.temMidia && estado.emPartida;
+  $("controlesMidia").classList.toggle("escondido", !comMidia);
+  $("avisoSemMidia").classList.toggle("escondido", !estado.emPartida || comMidia);
 }
 
 function largar(avisar) {
@@ -321,6 +333,66 @@ function largar(avisar) {
   const indice = estado.rede?.souAnfitriao() ? 0 : 1 + ids.length;
   meuCarro.reposicionar(-3 + (indice % 4) * 2.5, 30);
   if (avisar) estado.rede?.emitirLargada();
+}
+
+// --------------------------------------------------------- vídeo/áudio
+const telinhas = new Map();   // id -> elemento <video>
+
+function telinhaDe(id, rotulo) {
+  let v = telinhas.get(id);
+  if (v) return v;
+  v = document.createElement("video");
+  v.autoplay = true; v.playsInline = true; v.muted = id === "eu";
+  v.className = "telinha";
+  const envolt = document.createElement("div");
+  envolt.className = "telinhaEnvolt";
+  const tag = document.createElement("b");
+  tag.textContent = rotulo;
+  envolt.append(v, tag);
+  $("chamadas").appendChild(envolt);
+  v._envolt = envolt;
+  telinhas.set(id, v);
+  return v;
+}
+
+function removerTelinha(id) {
+  const v = telinhas.get(id);
+  if (!v) return;
+  v._envolt.remove();
+  telinhas.delete(id);
+}
+
+function aoStreamRemoto(id, stream) {
+  if (!stream) { removerTelinha(id); return; }
+  const carro = estado.carros.get(id);
+  telinhaDe(id, carro?.nome || "Jogador").srcObject = stream;
+}
+
+let micLigado = false, camLigada = false;
+
+async function alternarMic() {
+  if (!estado.rede?.temMidia) return;
+  const ok = await estado.rede.ligarMic(!micLigado);
+  if (ok) micLigado = !micLigado;
+  $("btnMic").classList.toggle("ativo", micLigado);
+  atualizarTelinhaLocal();
+}
+
+async function alternarCam() {
+  if (!estado.rede?.temMidia) return;
+  const ok = await estado.rede.ligarCam(!camLigada);
+  if (ok) camLigada = !camLigada;
+  $("btnCam").classList.toggle("ativo", camLigada);
+  atualizarTelinhaLocal();
+}
+
+function atualizarTelinhaLocal() {
+  const stream = estado.rede?.streamLocal?.();
+  if (stream && (micLigado || camLigada)) {
+    telinhaDe("eu", "você").srcObject = stream;
+  } else {
+    removerTelinha("eu");
+  }
 }
 
 async function montarRede() {
@@ -331,6 +403,7 @@ async function montarRede() {
       aoMudarJogadores: desenharPainel,
       aoLargada: () => largar(false),
       aoErro: () => desenharPainel(),
+      aoStreamRemoto,
     });
   } catch (e) {
     estado.rede = null;
@@ -480,6 +553,8 @@ async function iniciar() {
   });
   $("btnLargada").addEventListener("click", () => largar(true));
   $("abrirMenu").addEventListener("click", () => $("menu").classList.remove("escondido"));
+  $("btnMic").addEventListener("click", alternarMic);
+  $("btnCam").addEventListener("click", alternarCam);
 
   desenharPainel();
   requestAnimationFrame(laco);

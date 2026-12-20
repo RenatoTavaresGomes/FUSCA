@@ -67,3 +67,27 @@ Cada aparelho simula o próprio carro, então o acelerador responde na hora. Os
 carros dos outros chegam pela rede com o estado **e as velocidades**, e são
 projetados para onde provavelmente estão agora (`interpolar()` em `jogo.js`).
 Com 100 ms de atraso isso derruba o erro de posição de ~2 m para ~0,2 m.
+
+O ping de cada jogador (ida e volta até ele, medido a cada ~1,5 s) aparece do
+lado do nome no painel "Na partida".
+
+## Se o anfitrião cair
+
+Quem abriu a sala é o servidor, mas se o aparelho dele travar, perder a conexão
+ou fechar a aba, os outros não ficam na mão: assim que percebem que a conexão
+com o servidor caiu, todos descobrem (pelo roteiro que já recebiam) quem mais
+está na sala, e **o participante de menor id assume como novo servidor
+sozinho**, sem precisar reabrir nada — só aparece "trocando de servidor…" no
+painel por um instante. Quem não foi escolhido tenta reconectar automaticamente
+no mesmo código. Se o antigo anfitrião voltar depois, ele percebe que o lugar
+dele já foi ocupado e entra como convidado.
+
+## Chat de voz e câmera
+
+Com o botão 🎙️ (microfone) e 📷 (câmera) no painel "Na partida" dá para falar e
+se ver durante a corrida — é uma chamada WebRTC direta entre os aparelhos,
+separada da conexão que carrega a física do jogo, então um áudio/vídeo ruim não
+atrapalha o carro. As telinhas aparecem no canto inferior direito. Isso só
+funciona nesta versão hospedada (WebRTC de verdade); na versão de dentro do
+artifact do Claude não dá, porque o canal usado lá (a capability `room`) só
+carrega presença e eventos, não mídia.

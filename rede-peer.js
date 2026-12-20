@@ -2,10 +2,15 @@
 // WebRTC ponto a ponto com PeerJS. Quem abre a sala É o servidor — recebe o
 // estado de cada convidado e retransmite para os outros. O servidor de
 // sinalização público só serve para os dois se acharem; os dados vão diretos.
+//
+// Também mede o ping de cada conexão, troca áudio/vídeo (webcam) direto entre
+// todo mundo que estiver na sala, e faz o servidor trocar de dono sozinho se
+// quem estava hospedando cair: o participante de menor id assume na hora.
 
 const PEERJS = "https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js";
 const PREFIXO = "fuscabaja-";
 const ENVIO_HZ = 30;
+const PING_MS = 1500;
 
 function carregarPeerJS() {
   if (window.Peer) return Promise.resolve();
@@ -26,8 +31,9 @@ function codigoNovo() {
 }
 
 const limpar = (t, n = 18) => (typeof t === "string" ? t.replace(/[\u0000-\u001f\u007f]/g, "").slice(0, n) : "");
+const espera = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export async function criarRede({ aoMudarJogadores, aoLargada, aoErro }) {
+export async function criarRede({ aoMudarJogadores, aoLargada, aoErro, aoStreamRemoto }) {
   await carregarPeerJS();
 
   let peer = null;
@@ -37,13 +43,50 @@ export async function criarRede({ aoMudarJogadores, aoLargada, aoErro }) {
   let conectado = false;
   let ultimoEstado = null;
   let mensagem = "";
+  let trocandoServidor = false;
+  let destruido = false;
 
-  // anfitrião: id da conexão -> {conn, nome, carro, visto}
+  // anfitrião: id da conexão -> {conn, nome, carro, visto, ping}
   const clientes = new Map();
   // convidado: o que o anfitrião mandou da última vez
   let doAnfitriao = [];
   let conexaoAnfitriao = null;
+  let meuPingAoAnfitriao = null;
 
+  // ids reais de todo mundo conhecido na sala (para eleger novo anfitrião e para chamar em áudio/vídeo)
+  const participantes = new Set();
+
+  // --------------------------------------------------------- áudio/vídeo
+  let meuStream = null;            // MediaStream local (mic/câmera), null = desligado
+  const chamadas = new Map();      // id real -> MediaConnection
+  const streamsRemotos = new Map(); // id real -> MediaStream
+  const ultimaTentativa = new Map(); // id real -> timestamp da última tentativa de chamada
+
+  function chamarTodosConhecidos() {
+    if (!peer) return;
+    const agora = Date.now();
+    for (const id of participantes) {
+      if (id === meuId() || chamadas.has(id)) continue;
+      if (agora - (ultimaTentativa.get(id) || 0) < 4000) continue;
+      ultimaTentativa.set(id, agora);
+      try {
+        const chamada = peer.call(id, meuStream || new MediaStream());
+        ligarChamada(id, chamada);
+      } catch {}
+    }
+  }
+
+  function ligarChamada(id, chamada) {
+    chamadas.set(id, chamada);
+    chamada.on("stream", (streamRemoto) => { streamsRemotos.set(id, streamRemoto); aoStreamRemoto?.(id, streamRemoto); });
+    const encerrar = () => { chamadas.delete(id); streamsRemotos.delete(id); aoStreamRemoto?.(id, null); };
+    chamada.on("close", encerrar);
+    chamada.on("error", encerrar);
+  }
+
+  function meuId() { return peer?.id || ""; }
+
+  // ------------------------------------------------------------- ligação
   function novoPeer(id) {
     return new Promise((ok, erro) => {
       const p = new window.Peer(id, { debug: 0 });
@@ -59,80 +102,175 @@ export async function criarRede({ aoMudarJogadores, aoLargada, aoErro }) {
       if (c) { c.nome = limpar(dados.nome); c.carro = dados.carro; c.visto = Date.now(); }
     } else if (dados.t === "m" && papel === "convidado") {
       doAnfitriao = Array.isArray(dados.j) ? dados.j : [];
+      participantes.clear();
+      for (const j of doAnfitriao) { if (j?.idReal) participantes.add(j.idReal); else if (j?.id && j.id !== "anfitriao") participantes.add(j.id); }
+      participantes.add(PREFIXO + codigo);
+      participantes.add(meuId());
       aoMudarJogadores();
+      chamarTodosConhecidos();
     } else if (dados.t === "largada") {
       aoLargada();
+    } else if (dados.t === "ping") {
+      enviarPara(idRemetente, { t: "pong", ts: dados.ts });
+    } else if (dados.t === "pong") {
+      const latencia = Date.now() - dados.ts;
+      if (papel === "anfitriao") { const c = clientes.get(idRemetente); if (c) c.ping = latencia; }
+      else meuPingAoAnfitriao = latencia;
     }
   }
 
-  function ligarConexao(conn) {
-    conn.on("data", (d) => receber(d, conn.peer));
-    conn.on("close", () => { clientes.delete(conn.peer); aoMudarJogadores(); });
-    conn.on("error", () => { clientes.delete(conn.peer); aoMudarJogadores(); });
+  function enviarPara(idRemetente, msg) {
+    if (papel === "anfitriao") { const c = clientes.get(idRemetente); if (c?.conn?.open) try { c.conn.send(msg); } catch {} }
+    else if (conexaoAnfitriao?.open) try { conexaoAnfitriao.send(msg); } catch {}
   }
 
-  async function abrir(apelido) {
+  function ligarConexao(conn, aoFechar) {
+    conn.on("data", (d) => receber(d, conn.peer));
+    conn.on("close", () => aoFechar?.());
+    conn.on("error", () => aoFechar?.());
+  }
+
+  function ligarPeerParaChamadas() {
+    peer.on("call", (chamada) => {
+      chamada.answer(meuStream || new MediaStream());
+      ligarChamada(chamada.peer, chamada);
+    });
+  }
+
+  async function abrir(apelido, recuperando) {
     nome = limpar(apelido);
     papel = "anfitriao";
-    for (let tentativa = 0; tentativa < 4; tentativa++) {
-      codigo = codigoNovo();
+    if (!recuperando) codigo = codigoNovo();
+    for (let tentativa = 0; tentativa < 6; tentativa++) {
       try {
         peer = await novoPeer(PREFIXO + codigo);
         break;
       } catch (e) {
-        if (e?.type !== "unavailable-id" || tentativa === 3) { mensagem = "não consegui abrir a sala"; aoErro?.(e); return; }
+        if (e?.type !== "unavailable-id" || tentativa === 5) {
+          mensagem = recuperando ? "não consegui assumir o servidor" : "não consegui abrir a sala";
+          aoErro?.(e);
+          return false;
+        }
+        await espera(800);   // o antigo servidor pode ainda não ter liberado o id
       }
     }
     conectado = true;
+    trocandoServidor = false;
     mensagem = "";
+    clientes.clear();
+    participantes.add(PREFIXO + codigo);
     peer.on("connection", (conn) => {
       conn.on("open", () => {
-        clientes.set(conn.peer, { conn, nome: "", carro: null, visto: Date.now() });
+        clientes.set(conn.peer, { conn, nome: "", carro: null, visto: Date.now(), ping: null });
+        participantes.add(conn.peer);
         aoMudarJogadores();
+        chamarTodosConhecidos();
       });
-      ligarConexao(conn);
+      ligarConexao(conn, () => { clientes.delete(conn.peer); aoMudarJogadores(); });
     });
     peer.on("disconnected", () => { conectado = false; peer.reconnect(); aoMudarJogadores(); });
-    peer.on("error", (e) => { mensagem = String(e?.type || "erro"); aoMudarJogadores(); });
-    aoMudarJogadores();
-  }
-
-  async function entrar(apelido, cod) {
-    nome = limpar(apelido);
-    papel = "convidado";
-    codigo = limpar(cod, 8).toUpperCase().replace(/[^A-Z0-9]/g, "");
-    if (!codigo) { mensagem = "digite o código da sala"; aoMudarJogadores(); return; }
-    try {
-      peer = await novoPeer(undefined);
-    } catch (e) {
-      mensagem = "não consegui conectar"; aoErro?.(e); aoMudarJogadores(); return;
-    }
-    const conn = peer.connect(PREFIXO + codigo, { reliable: false, serialization: "json" });
-    conexaoAnfitriao = conn;
-    conn.on("open", () => { conectado = true; mensagem = ""; aoMudarJogadores(); });
-    conn.on("close", () => { conectado = false; mensagem = "a sala fechou"; aoMudarJogadores(); });
-    conn.on("error", () => { conectado = false; mensagem = "sala não encontrada"; aoMudarJogadores(); });
-    ligarConexao(conn);
-    peer.on("error", (e) => {
-      mensagem = e?.type === "peer-unavailable" ? "sala não encontrada" : String(e?.type || "erro");
-      conectado = false;
+    peer.on("error", async (e) => {
+      if (e?.type === "unavailable-id") {
+        // alguém já assumiu o nosso id — provavelmente eu "voltei" depois de uma troca. Vira convidado.
+        await entrar(nome, codigo, true);
+        return;
+      }
+      mensagem = String(e?.type || "erro");
       aoMudarJogadores();
     });
-    setTimeout(() => { if (!conectado) { mensagem = "sala não encontrada"; aoMudarJogadores(); } }, 8000);
+    ligarPeerParaChamadas();
+    aoMudarJogadores();
+    return true;
   }
 
-  // o anfitrião repassa, para cada convidado, o seu carro e o dos outros
+  async function entrar(apelido, cod, reconectando) {
+    nome = limpar(apelido);
+    papel = "convidado";
+    if (!reconectando) codigo = limpar(cod, 8).toUpperCase().replace(/[^A-Z0-9]/g, "");
+    if (!codigo) { mensagem = "digite o código da sala"; aoMudarJogadores(); return; }
+
+    if (!peer || peer.destroyed) {
+      try { peer = await novoPeer(undefined); ligarPeerParaChamadas(); }
+      catch (e) { mensagem = "não consegui conectar"; aoErro?.(e); aoMudarJogadores(); return; }
+      peer.on("error", (e) => {
+        if (conectado) return;
+        mensagem = e?.type === "peer-unavailable" ? "sala não encontrada" : String(e?.type || "erro");
+        aoMudarJogadores();
+      });
+    }
+
+    conectado = false;
+    const conn = peer.connect(PREFIXO + codigo, { reliable: false, serialization: "json" });
+    conexaoAnfitriao = conn;
+    conn.on("open", () => {
+      conectado = true; trocandoServidor = false; mensagem = "";
+      participantes.add(PREFIXO + codigo); participantes.add(meuId());
+      aoMudarJogadores();
+      chamarTodosConhecidos();
+    });
+    ligarConexao(conn, () => aoHospedeiroCaiu());
+    if (!reconectando) {
+      setTimeout(() => { if (!conectado) { mensagem = "sala não encontrada"; aoMudarJogadores(); } }, 8000);
+    }
+  }
+
+  // ------------------------------------------------------- troca de servidor
+  let tentandoMigrar = false;
+  async function aoHospedeiroCaiu() {
+    if (destruido || tentandoMigrar || papel !== "convidado") return;
+    conectado = false;
+    if (!doAnfitriao.length && participantes.size <= 1) {
+      // ninguém mais na sala — não tem pra quem passar o servidor
+      mensagem = "a sala fechou"; aoMudarJogadores(); return;
+    }
+    tentandoMigrar = true;
+    trocandoServidor = true;
+    mensagem = "o servidor caiu, escolhendo outro…";
+    aoMudarJogadores();
+
+    const idAntigo = PREFIXO + codigo;
+    const candidatos = [...participantes].filter((id) => id && id !== idAntigo).sort();
+    const novoAnfitriao = candidatos[0];
+
+    if (novoAnfitriao && novoAnfitriao === meuId()) {
+      mensagem = "assumindo como servidor…"; aoMudarJogadores();
+      const nomeAtual = nome;
+      const ok = await abrir(nomeAtual, true);
+      tentandoMigrar = false;
+      if (!ok) { mensagem = "não consegui assumir o servidor"; aoMudarJogadores(); }
+      return;
+    }
+
+    // não fui eleito: espero um pouco (dando tempo pro eleito assumir o id) e reconecto
+    const posicao = Math.max(0, candidatos.indexOf(meuId()));
+    await espera(900 + posicao * 500);
+    for (let tentativa = 0; tentativa < 8 && !destruido; tentativa++) {
+      await entrar(nome, codigo, true);
+      await espera(1200);
+      if (conectado) break;
+    }
+    tentandoMigrar = false;
+    if (!conectado) { mensagem = "não consegui reconectar ao servidor"; aoMudarJogadores(); }
+  }
+
+  // --------------------------------------------- ping e retransmissão de estado
   let ultimoEnvio = 0;
+  let ultimoPing = 0;
   function bombear() {
     const agora = Date.now();
+    if (agora - ultimoPing > PING_MS) {
+      ultimoPing = agora;
+      if (papel === "anfitriao") for (const [id, c] of clientes) if (c.conn.open) enviarPara(id, { t: "ping", ts: agora });
+      else if (conexaoAnfitriao?.open) conexaoAnfitriao.send({ t: "ping", ts: agora });
+    }
     if (agora - ultimoEnvio < 1000 / ENVIO_HZ) return;
     ultimoEnvio = agora;
 
     if (papel === "anfitriao") {
       for (const [id, c] of clientes) {
-        if (agora - c.visto > 10000) { clientes.delete(id); aoMudarJogadores(); continue; }
+        if (agora - c.visto > 10000) { clientes.delete(id); participantes.delete(id); aoMudarJogadores(); continue; }
         if (!c.conn.open) continue;
-        const j = [{ id: "anfitriao", nome, anfitriao: true, carro: ultimoEstado }];
+        const j = [{ id: "anfitriao", idReal: meuId(), nome, anfitriao: true, carro: ultimoEstado }];
         for (const [outroId, o] of clientes) {
           if (outroId === id || !o.carro) continue;
           j.push({ id: outroId, nome: o.nome, anfitriao: false, carro: o.carro });
@@ -147,13 +285,14 @@ export async function criarRede({ aoMudarJogadores, aoLargada, aoErro }) {
   return {
     tipo: "peer",
     precisaCodigo: true,
+    temMidia: true,
     codigo: () => codigo,
     conectado: () => conectado,
     souAnfitriao: () => papel === "anfitriao",
     temAnfitriao: () => papel === "anfitriao" || conectado,
 
-    abrirPartida: abrir,
-    entrarPartida: entrar,
+    abrirPartida: (apelido) => abrir(apelido, false),
+    entrarPartida: (apelido, cod) => entrar(apelido, cod, false),
 
     enviarEstado(estado) { ultimoEstado = estado; bombear(); },
 
@@ -166,18 +305,63 @@ export async function criarRede({ aoMudarJogadores, aoLargada, aoErro }) {
       if (papel === "anfitriao") {
         return [...clientes.entries()]
           .filter(([, c]) => c.carro)
-          .map(([id, c]) => ({ id, nome: c.nome, ehAnfitriao: false, carro: c.carro }));
+          .map(([id, c]) => ({ id, nome: c.nome, ehAnfitriao: false, carro: c.carro, ping: c.ping }));
       }
       return doAnfitriao
         .filter((j) => j && j.carro)
-        .map((j) => ({ id: String(j.id), nome: limpar(j.nome), ehAnfitriao: !!j.anfitriao, carro: j.carro }));
+        .map((j) => ({ id: String(j.id), nome: limpar(j.nome), ehAnfitriao: !!j.anfitriao, carro: j.carro, ping: j.anfitriao ? meuPingAoAnfitriao : null }));
     },
 
+    meuPing: () => (papel === "anfitriao" ? 0 : meuPingAoAnfitriao),
+
     status() {
+      if (trocandoServidor) return mensagem || "trocando de servidor…";
       if (mensagem) return mensagem;
       if (!papel) return "fora de uma sala";
       if (!conectado) return "conectando…";
       return papel === "anfitriao" ? `sala ${codigo} aberta` : `na sala ${codigo}`;
+    },
+
+    // --------------------------------------------------- áudio/vídeo
+    async ligarMic(ligado) {
+      if (ligado) {
+        const faixa = meuStream?.getAudioTracks()[0];
+        if (faixa) { faixa.enabled = true; return true; }
+        try {
+          const novo = await navigator.mediaDevices.getUserMedia({ audio: true });
+          if (meuStream) novo.getAudioTracks().forEach((t) => meuStream.addTrack(t));
+          else meuStream = novo;
+          chamarTodosConhecidos();
+          return true;
+        } catch { return false; }
+      }
+      meuStream?.getAudioTracks().forEach((t) => (t.enabled = false));
+      return true;
+    },
+
+    async ligarCam(ligado) {
+      if (ligado) {
+        const faixa = meuStream?.getVideoTracks()[0];
+        if (faixa) { faixa.enabled = true; return true; }
+        try {
+          const novo = await navigator.mediaDevices.getUserMedia({ video: { width: 240, height: 180 } });
+          if (meuStream) novo.getVideoTracks().forEach((t) => meuStream.addTrack(t));
+          else meuStream = novo;
+          chamarTodosConhecidos();
+          return true;
+        } catch { return false; }
+      }
+      meuStream?.getVideoTracks().forEach((t) => (t.enabled = false));
+      return true;
+    },
+
+    streamLocal: () => meuStream,
+    streamsRemotos: () => streamsRemotos,
+
+    destruir() {
+      destruido = true;
+      meuStream?.getTracks().forEach((t) => t.stop());
+      try { peer?.destroy(); } catch {}
     },
   };
 }
